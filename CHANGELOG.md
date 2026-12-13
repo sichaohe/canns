@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- **`PlaceCellNetwork` kernels are now Gaussian in geodesic distance (#105).** `make_connection` and `input_bump` used `exp(-d / (2 * a**2))`, which is exponential in the geodesic length `d` — the effective decay length was `2 * a**2` (not `a`), so the kernel was not scale-invariant and was far narrower than the documented width near the centre (weight ratio at `d = a` was ≈ 0.19 instead of `exp(-0.5)` ≈ 0.61). Both now use `exp(-0.5 * (d / a)**2)`, matching the class docstrings, the rest of the package (`CANN1D_SFA.make_conn`, `GridCellNetwork`, …) and Chu et al. 2024. **Numerical behaviour changes** for existing `PlaceCellNetwork` users: the new kernel is larger than the old one for `d < 1` (in the distance unit of `d`) and smaller in the tail beyond, so bumps become wider and the drive near the bump centre increases. To keep a previous effective width, set `a_new ≈ sqrt(2) * a_old**2`, which matches the 1/e decay distance (old `2 * a_old**2`, new `sqrt(2) * a_new`); re-tune `A` / `J0` afterwards.
+- **`MovementCostGrid.get_cell_index` resolved every position to the wrong grid row.** The row was computed as `edge_idx_in_descending - 1`, one row above the cell that contains the position, and the whole top row returned `-1` (out of bounds). On the T-maze grid used by `examples/cann/theta_sweep_place_cell_network.py` all 3153 accessible cells resolved incorrectly, so `PlaceCellNetwork.input_bump` read its input bump from the neighbouring row and applied no input at all in the top row. The lookup now mirrors the x handling (`jnp.searchsorted(y_edges[::-1], y, side="right")`), giving the documented convention `y_edges[row] > y >= y_edges[row + 1]` (bottom-inclusive, top-exclusive). `get_geodesic_index_by_pos` on the navigation tasks inherits the fix.
+
 ## [1.5.0] - 2026-09-23
 
 ### Breaking
