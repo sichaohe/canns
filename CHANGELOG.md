@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.6.0] - 2026-12-26
 
 ### Changed
 - `sampling_backend="rust"` is now `"bounded"`: the dense fuzzy-union kernel moved from canns-lib into canns (`_fuzzy_union_dense`, NumPy with an optional Numba kernel, no fastmath). It gives the same result as `canns_lib._ripser_core.fuzzy_union` bit for bit for n in {0, 1, 2, 63, 64, 65, 130, 300}. The old name is still accepted and raises a `DeprecationWarning`.
