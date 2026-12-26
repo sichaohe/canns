@@ -784,7 +784,7 @@ class PlaceCellNetwork(BasicModel):
         @jax.vmap
         def kernel_row(d):
             # d: (cell_num,) distances from one cell to all others
-            return self.J0 * bm.exp(-d / (2 * self.a**2)) / ((2 * bm.pi) * self.a**2)
+            return self.J0 * bm.exp(-0.5 * bm.square(d / self.a)) / ((2 * bm.pi) * self.a**2)
 
         return kernel_row(self.D)
 
@@ -842,7 +842,7 @@ class PlaceCellNetwork(BasicModel):
         # Zero out the input if the position was invalid (cell_idx < 0)
         # This is JAX-compatible
         is_valid = cell_idx >= 0
-        bump = self.A * bm.exp(-d / (2 * self.a**2))
+        bump = self.A * bm.exp(-0.5 * bm.square(d / self.a))
         return bm.where(is_valid, bump, bm.zeros_like(bump))
 
     def update(self, animal_pos, theta_input):

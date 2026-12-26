@@ -335,14 +335,13 @@ class MovementCostGrid:
 
         # y_edges is descending (max_y to min_y), so we need special handling
         # For descending array, a cell row is defined where y_edges[row] > y >= y_edges[row+1]
-        # Method: search in ascending array (reversed) and convert
+        # Method: search in ascending array (reversed) and convert, mirroring the x handling
         y_edges_ascending = y_edges_jax[::-1]
-        # searchsorted with side='left' finds leftmost position where y_edges_ascending[idx] >= y
-        idx_in_ascending = jnp.searchsorted(y_edges_ascending, y, side="left")
-        # Convert to descending array index: this gives the edge index
-        edge_idx_in_descending = len(y_edges_jax) - 1 - idx_in_ascending
-        # The cell is one row above this edge (because y_edges[row] > y >= y_edges[row+1])
-        row = edge_idx_in_descending - 1
+        # searchsorted with side='right' gives the first ascending edge strictly above y,
+        # i.e. the top edge of the containing cell (bottom-inclusive, top-exclusive)
+        idx_in_ascending = jnp.searchsorted(y_edges_ascending, y, side="right")
+        # Convert to descending array index: that edge is y_edges[row] of the containing cell
+        row = (len(y_edges_jax) - 1) - idx_in_ascending
 
         # Clip indices to valid range to avoid index errors
         # JAX-compatible: no if statements, just array operations
