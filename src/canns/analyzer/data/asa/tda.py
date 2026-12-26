@@ -9,7 +9,6 @@ from typing import Any
 
 import matplotlib.pyplot as plt
 import numpy as np
-from canns_lib import _ripser_core
 from canns_lib.ripser import ripser
 from matplotlib import gridspec
 from scipy.sparse import coo_matrix
@@ -71,7 +70,6 @@ def tda_vis(embed_data: np.ndarray, config: TDAConfig | None = None, **kwargs) -
     elif kwargs:
         raise TypeError("Pass either config or TDA keyword arguments, not both")
     config = _resolve_configuration(config)
-    _check_backend_availability(config)
     if config.do_shuffle:
         _validate_shuffle_input(
             embed_data,
@@ -287,13 +285,20 @@ def _compute_persistence(
             do_cocycles=do_cocycles,
         )
     )
-    _check_backend_availability(config)
     return _compute_real_persistence(sspikes, config)["persistence"]
 
 
 def _resolve_configuration(config: TDAConfig) -> TDAConfig:
-    if config.sampling_backend not in {"python", "rust"}:
-        raise ValueError("sampling_backend must be 'python' or 'rust'")
+    if config.sampling_backend == "rust":
+        warnings.warn(
+            "sampling_backend='rust' is now 'bounded': the fuzzy-union kernel moved "
+            "into canns, so this path no longer calls canns-lib",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        config = replace(config, sampling_backend="bounded")
+    if config.sampling_backend not in {"python", "bounded"}:
+        raise ValueError("sampling_backend must be 'python' or 'bounded'")
     if config.ph_threshold_policy not in {"legacy", "max_finite_float32"}:
         raise ValueError("ph_threshold_policy must be 'legacy' or 'max_finite_float32'")
     if config.ph_threshold is not None:
@@ -331,21 +336,57 @@ def _validate_pipeline_parameters(activity, config):
         raise ValueError("nbs cannot exceed n_points")
 
 
-def _rust_fuzzy_union_function():
-    function = getattr(_ripser_core, "fuzzy_union", None)
-    if not callable(function):
-        raise ImportError(
-            "sampling_backend='rust' requires canns-lib with fuzzy_union; "
-            "upgrade canns-lib or explicitly select sampling_backend='python'"
+def _fuzzy_union_dense(rows, cols, vals, n):
+    """Owned dense float64 fuzzy union of directed edges, one allocation.
+
+    Off-diagonal pairs combine as ``a + b - a * b`` and a diagonal ``a`` as
+    ``a + a - a * a``; a repeated directed edge keeps its last value. This is
+    what ``canns_lib._ripser_core.fuzzy_union`` did until canns-lib 1.0, bit
+    for bit, and it lives here because canns-lib no longer carries a Rust
+    kernel for it.
+    """
+    rows = np.ascontiguousarray(rows, dtype=np.int64)
+    cols = np.ascontiguousarray(cols, dtype=np.int64)
+    vals = np.ascontiguousarray(vals, dtype=np.float64)
+    if rows.ndim != 1 or rows.shape != cols.shape or rows.shape != vals.shape:
+        raise ValueError(
+            f"rows, cols and vals must be 1D arrays of equal length (got {rows.shape}, "
+            f"{cols.shape}, {vals.shape})"
         )
-    return function
+    if rows.size:
+        if rows.min() < 0 or cols.min() < 0 or rows.max() >= n or cols.max() >= n:
+            raise ValueError(f"an edge index lies outside the matrix of size {n}")
+        if not np.isfinite(vals).all():
+            raise ValueError("an edge has a nonfinite weight")
+    return _fuzzy_union_dense_numba(rows, cols, vals, n)
 
 
-def _check_backend_availability(config: TDAConfig):
-    # Capability checks happen before real analysis; numerical failures never
-    # select a different pipeline or restart with a different random shift.
-    if config.sampling_backend == "rust":
-        _rust_fuzzy_union_function()
+@njit
+def _fuzzy_union_dense_numba(rows, cols, vals, n):
+    out = np.zeros((n, n), dtype=np.float64)
+    for edge in range(rows.shape[0]):
+        out[rows[edge], cols[edge]] = vals[edge]
+    # Upper-triangular tiles only: a step writes both (i, j) and (j, i), so a
+    # lower tile would combine an already combined pair. Tiling is for
+    # transpose locality; the arithmetic stays a + b - a * b and is never
+    # reassociated (no fastmath), which is what makes the result bit-identical
+    # to the Rust kernel this replaces.
+    tile = 64
+    for row_start in range(0, n, tile):
+        row_end = min(row_start + tile, n)
+        for col_start in range(row_start, n, tile):
+            col_end = min(col_start + tile, n)
+            for i in range(row_start, row_end):
+                for j in range(max(col_start, i + 1), col_end):
+                    a = out[i, j]
+                    b = out[j, i]
+                    combined = a + b - a * b
+                    out[i, j] = combined
+                    out[j, i] = combined
+    for i in range(n):
+        a = out[i, i]
+        out[i, i] = a + a - a * a
+    return out
 
 
 def _ph_threshold_options(distance, config):
@@ -433,19 +474,18 @@ def _sample_denoising(data, k=10, num_sample=500, omega=0.2, metric="euclidean",
     """
     if not 1 <= k <= len(data) or not 1 <= num_sample <= len(data):
         raise ValueError("k and num_sample must be in [1, available points]")
-    if backend == "rust":
-        return _sample_denoising_rust(data, k, num_sample, omega, metric)
+    if backend == "bounded":
+        return _sample_denoising_bounded(data, k, num_sample, omega, metric)
     if backend != "python":
-        raise ValueError("sampling backend must be 'python' or 'rust'")
+        raise ValueError("sampling backend must be 'python' or 'bounded'")
     if HAS_NUMBA:
         return _sample_denoising_numba(data, k, num_sample, omega, metric)
     else:
         return _sample_denoising_numpy(data, k, num_sample, omega, metric)
 
 
-def _sample_denoising_rust(data, k, num_sample, omega, metric):
+def _sample_denoising_bounded(data, k, num_sample, omega, metric):
     """Same density graph and greedy selection with bounded sorting temporaries."""
-    fuzzy_union = _rust_fuzzy_union_function()
     n = data.shape[0]
     distances = squareform(pdist(data, metric))
     width = k
@@ -458,12 +498,7 @@ def _sample_denoising_rust(data, k, num_sample, omega, metric):
     sigmas, rhos = _smooth_knn_dist(knn_distances, k, local_connectivity=0)
     rows, cols, vals = _compute_membership_strengths(indices, knn_distances, sigmas, rhos)
     del indices, knn_distances, sigmas, rhos
-    adjacency = fuzzy_union(
-        np.ascontiguousarray(rows, dtype=np.int64),
-        np.ascontiguousarray(cols, dtype=np.int64),
-        np.ascontiguousarray(vals, dtype=np.float64),
-        n,
-    )
+    adjacency = _fuzzy_union_dense(rows, cols, vals, n)
     del rows, cols, vals
     selected, scores = _greedy_sampling_numba(adjacency, num_sample, omega)
     sampled = _build_distance_matrix_numba(adjacency, selected)
@@ -780,7 +815,8 @@ def _run_shuffle_analysis(
     """Run the complete real-data pipeline after every independent neuron shift.
 
     CANNs owns the analysis and bounded scheduler. Every real and shuffled
-    analysis calls the same Rust PH backend through canns_lib.ripser.ripser.
+    analysis calls the same persistent-homology backend through
+    canns_lib.ripser.ripser (ASAph since canns-lib 1.0).
     Failures retain the iteration and offsets; there is no backend fallback.
     """
     if config is None:
@@ -796,7 +832,6 @@ def _run_shuffle_analysis(
         overrides["progress_bar"] = progress_bar
     config = replace(config, **overrides)
     config = _resolve_configuration(config)
-    _check_backend_availability(config)
     activity, offsets = _validate_shuffle_input(
         sspikes,
         config.num_shuffles,

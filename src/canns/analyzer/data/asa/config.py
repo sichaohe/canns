@@ -79,9 +79,12 @@ class TDAConfig:
     shuffle_workers : int
         Maximum number of simultaneous complete analyses; defaults to one.
     sampling_backend : str
-        ``"python"`` keeps the existing sampling implementation. ``"rust"``
-        uses bounded sorting temporaries and the canns-lib fuzzy-union kernel;
-        it does not change the final distance-graph algorithm.
+        ``"python"`` keeps the existing sampling implementation. ``"bounded"``
+        uses bounded sorting temporaries and a dense fuzzy-union kernel; it
+        does not change the final distance-graph algorithm. ``"rust"`` is the
+        former name of ``"bounded"`` and is still accepted with a deprecation
+        warning: the kernel moved into canns, so this path no longer calls
+        canns-lib.
     ph_threshold_policy : str
         ``"legacy"`` preserves Ripser's default threshold. The optional
         ``"max_finite_float32"`` stops at the greatest finite edge value in
