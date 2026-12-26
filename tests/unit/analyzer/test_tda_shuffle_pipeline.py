@@ -417,7 +417,6 @@ def test_seed_plan_matches_default_rng_and_keeps_input(
 def test_invalid_seed_rejected_before_real_without_mutating_generator(
     monkeypatch, activity, config, seed
 ):
-    monkeypatch.setattr(tda, "_check_backend_availability", lambda *args, **kwargs: None)
     monkeypatch.setattr(
         tda, "_compute_real_persistence", lambda *args: pytest.fail("real analysis started")
     )
@@ -487,33 +486,61 @@ def test_threshold_policy_is_optional_and_respects_explicit_cutoff(config):
         )
 
 
-def test_rust_sampler_preserves_density_selection(monkeypatch):
+def test_bounded_sampler_preserves_density_selection(monkeypatch):
     called = []
+    real = tda._fuzzy_union_dense
 
-    def fuzzy(rows, cols, vals, n):
-        assert rows.dtype == cols.dtype == np.dtype("int64")
-        assert vals.dtype == np.dtype("float64")
-        assert rows.flags.c_contiguous and cols.flags.c_contiguous and vals.flags.c_contiguous
+    def recording(rows, cols, vals, n):
         called.append(n)
-        directed = np.zeros((n, n))
-        directed[rows, cols] = vals
-        return directed + directed.T - directed * directed.T
+        return real(rows, cols, vals, n)
 
-    monkeypatch.setattr(tda, "_rust_fuzzy_union_function", lambda: fuzzy)
+    monkeypatch.setattr(tda, "_fuzzy_union_dense", recording)
     data = np.random.default_rng(2).normal(size=(18, 3))
     baseline = tda._sample_denoising_numba(data, 5, 8, 1.0, "euclidean")
-    candidate = tda._sample_denoising(data, 5, 8, 1.0, "euclidean", backend="rust")
+    candidate = tda._sample_denoising(data, 5, 8, 1.0, "euclidean", backend="bounded")
     assert called == [18]
     np.testing.assert_array_equal(candidate[0], baseline[0])
     np.testing.assert_allclose(candidate[1], baseline[1], rtol=1e-14, atol=1e-14)
     np.testing.assert_allclose(candidate[2], baseline[2], rtol=1e-14, atol=1e-14)
 
 
-def test_rust_sampling_unavailable_fails_before_real(monkeypatch, activity, config):
-    monkeypatch.delattr(tda._ripser_core, "fuzzy_union", raising=False)
-    monkeypatch.setattr(tda, "_compute_real_persistence", lambda *a: pytest.fail("real PH started"))
-    with pytest.raises(ImportError, match="fuzzy_union"):
-        tda.tda_vis(activity, config=replace(config, sampling_backend="rust"))
+def test_fuzzy_union_dense_keeps_last_duplicate_and_the_diagonal_formula():
+    rows = np.array([0, 0, 1, 0], dtype=np.int64)
+    cols = np.array([1, 1, 0, 0], dtype=np.int64)
+    vals = np.array([0.1, 0.7, 0.2, 0.3])
+    out = tda._fuzzy_union_dense(rows, cols, vals, 2)
+    assert out[0, 1] == out[1, 0] == (0.7 + 0.2 - 0.7 * 0.2)
+    assert out[0, 0] == (0.3 + 0.3 - 0.3 * 0.3)
+    assert out.dtype == np.float64 and out.flags.c_contiguous
+
+
+@pytest.mark.parametrize(
+    "rows,cols,vals,n",
+    [
+        ([0], [], [1.0], 2),
+        ([-1], [0], [1.0], 2),
+        ([2], [0], [1.0], 2),
+        ([0], [2], [1.0], 2),
+        ([0], [0], [np.nan], 2),
+        ([0], [0], [np.inf], 2),
+    ],
+)
+def test_fuzzy_union_dense_rejects_bad_input(rows, cols, vals, n):
+    with pytest.raises(ValueError):
+        tda._fuzzy_union_dense(
+            np.array(rows, dtype=np.int64),
+            np.array(cols, dtype=np.int64),
+            np.array(vals, dtype=np.float64),
+            n,
+        )
+
+
+def test_rust_backend_name_is_a_deprecated_alias(config):
+    with pytest.warns(DeprecationWarning, match="bounded"):
+        resolved = tda._resolve_configuration(replace(config, sampling_backend="rust"))
+    assert resolved.sampling_backend == "bounded"
+    with pytest.raises(ValueError, match="sampling_backend"):
+        tda._resolve_configuration(replace(config, sampling_backend="numba"))
 
 
 def test_higher_dimensions_remain_plotable():
